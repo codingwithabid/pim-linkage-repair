@@ -1,33 +1,25 @@
 #!/usr/bin/env python3
 """
-publish_auto_generated_variants_negative.py
-===========================================
+publish_pending_variants.py
+===========================
 
-Final script in the NEGATIVE product-repair toolchain. Runs AFTER:
-    repair_products_negative.py             (produces
-                                             variant_states_pre_repair_negative.json)
-    push_products_negative.py               (PUTs products — may create
-                                             variant drafts)
-    repair_archived_products_negative.py    (the archived-product flow)
+Fourth and final script in the product-repair toolchain. Runs AFTER:
+    repair_products.py            (produces variant_states_pre_repair.json)
+    push_products.py              (PUTs products — may create variant drafts)
+    repair_archived_products.py   (the archived-product flow)
 
 Why this exists
 ---------------
 When the previous scripts PUT product payloads or do state transitions,
 the PIM platform automatically creates a DRAFT revision on each variant
-that gets re-linked. This is what "auto-generated" refers to: variants
-the platform spun up drafts for as a side-effect of the product PUTs,
-NOT drafts the operator created by hand. If the variant was PUBLISHED
-before the run started, that auto-generated draft needs to be promoted
-to live so the new product↔variant linkage actually goes out. This
-script finds those variants and publishes them.
-
-The two pipelines (positive and negative) each have their own snapshot
-file, so this script's filter only sees the variants that the negative
-pipeline touched — the positive pipeline's variants stay out of scope.
+that gets re-linked. If the variant was PUBLISHED before the run started,
+that draft needs to be promoted to live so the new product↔variant
+linkage actually goes out. This script finds those variants and
+publishes them.
 
 Filter
 ------
-From variant_states_pre_repair_negative.json, take only variants where
+From variant_states_pre_repair.json, take only variants where
     state == "PUBLISHED"
 (DRAFT-state variants are left alone — they were already drafts before
  the run, so the new draft revision is the right resting state.)
@@ -60,26 +52,23 @@ A variant that was DRAFT before the run is *meant* to be a draft right
 now. The product scripts may have piled additional draft content on top
 of an existing draft revision — that's fine, it's still a draft, no
 publish needed. Only variants that started PUBLISHED need their newly-
-created (auto-generated) draft promoted.
+created draft promoted.
 
-The "status" field in variant_states_pre_repair_negative.json was captured
-at the start of repair_products_negative.py's run — so it's the
-authoritative "before" state we use for this decision.
+The "status" field in variant_states_pre_repair.json was captured at
+the start of repair_products.py's run — so it's the authoritative
+"before" state we use for this decision.
 
 Usage
 -----
     # Dry run — see counts, no HTTP traffic
-    python3 publish_auto_generated_variants_negative.py \\
-        --input ./out-products-negative --dry-run
+    python3 publish_pending_variants.py --input ./out-products --dry-run
 
     # Check phase only — probe which variants have drafts, no COMMIT
-    python3 publish_auto_generated_variants_negative.py \\
-        --input ./out-products-negative --stop-after check
+    python3 publish_pending_variants.py --input ./out-products --stop-after check
 
     # Full run
     export API_COOKIE='...'
-    python3 publish_auto_generated_variants_negative.py \\
-        --input ./out-products-negative --workers 8
+    python3 publish_pending_variants.py --input ./out-products --workers 8
 """
 
 from __future__ import annotations
@@ -173,9 +162,9 @@ def setup_logging(log_dir: Path, verbose: bool = False) -> logging.Logger:
     """
     Three rotating handlers + console mirror at INFO+:
 
-      publish-auto-generated-variants-negative.run.log      — everything (DEBUG if --verbose, else INFO)
-      publish-auto-generated-variants-negative.success.log  — INFO-level per-variant verdicts
-      publish-auto-generated-variants-negative.errors.log   — WARNING+ (propagates to run.log)
+      publish-variants.run.log      — everything (DEBUG if --verbose, else INFO)
+      publish-variants.success.log  — INFO-level per-variant verdicts
+      publish-variants.errors.log   — WARNING+ (propagates to run.log)
     """
     log_dir.mkdir(parents=True, exist_ok=True)
     formatter = logging.Formatter(LOG_FMT, datefmt=LOG_DATEFMT)
@@ -193,7 +182,7 @@ def setup_logging(log_dir: Path, verbose: bool = False) -> logging.Logger:
     main.propagate = False
     main.handlers.clear()
     main.addHandler(_rotating(
-        log_dir / "publish-auto-generated-variants-negative.run.log",
+        log_dir / "publish-variants.run.log",
         logging.DEBUG if verbose else logging.INFO,
     ))
     console = logging.StreamHandler(sys.stderr)
@@ -205,13 +194,13 @@ def setup_logging(log_dir: Path, verbose: bool = False) -> logging.Logger:
     ok.setLevel(logging.INFO)
     ok.propagate = False
     ok.handlers.clear()
-    ok.addHandler(_rotating(log_dir / "publish-auto-generated-variants-negative.success.log", logging.INFO))
+    ok.addHandler(_rotating(log_dir / "publish-variants.success.log", logging.INFO))
 
     err = logging.getLogger("variants.err")
     err.setLevel(logging.WARNING)
     err.propagate = True
     err.handlers.clear()
-    err.addHandler(_rotating(log_dir / "publish-auto-generated-variants-negative.errors.log", logging.WARNING))
+    err.addHandler(_rotating(log_dir / "publish-variants.errors.log", logging.WARNING))
 
     main.info("publish-variants logging initialised: dir=%s verbose=%s",
               log_dir, verbose)
@@ -492,8 +481,8 @@ def main() -> int:
     )
     ap.add_argument(
         "--input", required=True, type=Path,
-        help="Output dir from repair_products_negative.py "
-             "(contains variant_states_pre_repair_negative.json)",
+        help="Output dir from repair_products.py "
+             "(contains variant_states_pre_repair.json)",
     )
     ap.add_argument(
         "--api-host",
@@ -520,12 +509,12 @@ def main() -> int:
         help="Raw Cookie header (or API_COOKIE env)",
     )
     ap.add_argument(
-        "--workers", type=int, default=8,
-        help="Concurrent check + batch workers (default 8)",
+        "--workers", type=int, default=1,
+        help="Concurrent check + batch workers (default 1)",
     )
     ap.add_argument(
-        "--batch-size", type=int, default=50,
-        help="Max variants per COMMIT batch (default 50)",
+        "--batch-size", type=int, default=1,
+        help="Max variants per COMMIT batch (default 1)",
     )
     ap.add_argument(
         "--delay-ms", type=int, default=100,
@@ -578,12 +567,12 @@ def main() -> int:
     )
 
     # --- load variant_states_pre_repair.json ---
-    vstate_path = args.input / "variant_states_pre_repair_negative.json"
+    vstate_path = args.input / "variant_states_pre_repair.json"
     if not vstate_path.exists():
-        log.error("variant_states_pre_repair_negative.json not found at %s", vstate_path)
+        log.error("variant_states_pre_repair.json not found at %s", vstate_path)
         return 1
     variant_states = json.loads(vstate_path.read_text())
-    log.info("loaded variant_states_pre_repair_negative.json with %d variants", len(variant_states))
+    log.info("loaded variant_states_pre_repair.json with %d variants", len(variant_states))
 
     # --- filter to status=PUBLISHED only ---
     log.info("[1/3] scan: filtering to variants with snapshot status=PUBLISHED")

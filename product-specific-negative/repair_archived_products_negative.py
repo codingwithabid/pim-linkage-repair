@@ -725,12 +725,12 @@ def main() -> int:
         default=os.environ.get("API_COOKIE", ""),
     )
     ap.add_argument(
-        "--workers", type=int, default=8,
-        help="Concurrent batch + PUT workers (default 8)",
+        "--workers", type=int, default=1,
+        help="Concurrent batch + PUT workers (default 1)",
     )
     ap.add_argument(
-        "--batch-size", type=int, default=50,
-        help="Max products per batch call (default 50)",
+        "--batch-size", type=int, default=1,
+        help="Max products per batch call (default 1)",
     )
     ap.add_argument(
         "--delay-ms", type=int, default=100,
