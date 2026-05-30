@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
 """
-push_products.py
-================
+push_products_negative.py
+=========================
 
-Product-side counterpart of push_variants.py.
+Negative-pipeline counterpart of push_products.py.
 
-Reads `product_map.json` and the repaired product payloads produced by
-`repair_products.py`, then pushes each non-archived product back to the
-platform with a PUT, optionally followed by a batched COMMIT.
+Same logic, same decision matrix — reads `product_map_negative.json`
+(the output of repair_products_negative.py) and the repaired product
+payloads, then pushes each non-archived product back to the platform.
+
+The two pipelines stay isolated by reading different map files, so
+operators can run them in either order or independently.
 
 Filter
 ------
-Only products in `product_map.json` where `state != ARCHIVED` are
-processed. Archived products are skipped at scan time — those are
-handled by repair_archived_products.py (a separate script with the
-full recover→PUT→archive flow). The skipped-archived count is surfaced
-in the run log.
+Only products in `product_map_negative.json` where `state != ARCHIVED`
+are processed. Archived products are skipped at scan time — those are
+handled by repair_archived_products_negative.py (a separate script with
+the full recover→PUT→archive flow). The skipped-archived count is
+surfaced in the run log.
 
-Decision matrix (status from product_map.json):
+Decision matrix (status from product_map_negative.json):
 
     status=PUBLISHED  →  PUT payload, then COMMIT  (republish, no READY)
     status=DRAFT      →  PUT payload only          (leave as draft)
@@ -63,18 +66,18 @@ Multi-site PUT contract (matches push_variants.py):
 Usage
 -----
     export API_COOKIE='...'
-    python3 push_products.py --input ./out-products --workers 4
+    python3 push_products_negative.py --input ./out-products-negative --workers 4
 
 Files read
 ----------
-    <input>/product_map.json
+    <input>/product_map_negative.json
     <input>/<tpl>/<siteIds-joined>/<productId>.json
 
 Files written
 -------------
-    <input>/logs/push-products.run.log
-    <input>/logs/push-products.success.log
-    <input>/logs/push-products.errors.log
+    <input>/logs/push-products-negative.run.log
+    <input>/logs/push-products-negative.success.log
+    <input>/logs/push-products-negative.errors.log
 """
 
 from __future__ import annotations
@@ -97,7 +100,7 @@ import requests
 
 
 # ---------------------------------------------------------------------------
-# Site configuration — same as repair_products.py
+# Site configuration — same as repair_products_negative.py
 # ---------------------------------------------------------------------------
 PRIMARY_SITE_ID = "201cb789-4198-488b-a5eb-4e7df0fb4bee"
 FALLBACK_SITE_IDS = [
@@ -168,9 +171,9 @@ def setup_logging(log_dir: Path, verbose: bool = False) -> logging.Logger:
     """
     Three rotating handlers + console mirror at INFO+:
 
-      push-products.run.log      — everything (DEBUG if --verbose else INFO)
-      push-products.success.log  — per-product verdicts (INFO only)
-      push-products.errors.log   — WARNING+ (propagates to run.log)
+      push-products-negative.run.log      — everything (DEBUG if --verbose else INFO)
+      push-products-negative.success.log  — per-product verdicts (INFO only)
+      push-products-negative.errors.log   — WARNING+ (propagates to run.log)
     """
     log_dir.mkdir(parents=True, exist_ok=True)
     formatter = logging.Formatter(LOG_FMT, datefmt=LOG_DATEFMT)
@@ -188,7 +191,7 @@ def setup_logging(log_dir: Path, verbose: bool = False) -> logging.Logger:
     main.propagate = False
     main.handlers.clear()
     main.addHandler(_rotating(
-        log_dir / "push-products.run.log",
+        log_dir / "push-products-negative.run.log",
         logging.DEBUG if verbose else logging.INFO,
     ))
     console = logging.StreamHandler(sys.stderr)
@@ -200,13 +203,13 @@ def setup_logging(log_dir: Path, verbose: bool = False) -> logging.Logger:
     ok.setLevel(logging.INFO)
     ok.propagate = False
     ok.handlers.clear()
-    ok.addHandler(_rotating(log_dir / "push-products.success.log", logging.INFO))
+    ok.addHandler(_rotating(log_dir / "push-products-negative.success.log", logging.INFO))
 
     err = logging.getLogger("push.err")
     err.setLevel(logging.WARNING)
     err.propagate = True
     err.handlers.clear()
-    err.addHandler(_rotating(log_dir / "push-products.errors.log", logging.WARNING))
+    err.addHandler(_rotating(log_dir / "push-products-negative.errors.log", logging.WARNING))
 
     main.info("push-products logging initialised: dir=%s verbose=%s",
               log_dir, verbose)
@@ -340,7 +343,7 @@ def collect_work_items(
         )
 
     # Surface map entries that have no file on disk (probably fetch_failed
-    # in repair_products.py).
+    # in repair_products_negative.py).
     map_missing_file = [
         pid for pid, meta in product_map.items()
         if pid not in found_ids and meta.get("status") is not None
@@ -650,11 +653,11 @@ def main() -> int:
     )
     ap.add_argument(
         "--input", required=True, type=Path,
-        help="Output dir from repair_products.py (contains product_map.json + payloads)",
+        help="Output dir from repair_products_negative.py (contains product_map_negative.json + payloads)",
     )
     ap.add_argument(
         "--api-host",
-        default="http://localhost:8080",
+        default="https://nochannel-test-1-api.nochannel-test.upstart.team",
         help="API host (no trailing slash)",
     )
     ap.add_argument(
@@ -729,12 +732,12 @@ def main() -> int:
     )
 
     # --- load product_map.json ---
-    map_path = args.input / "product_map.json"
+    map_path = args.input / "product_map_negative.json"
     if not map_path.exists():
-        log.error("product_map.json not found at %s", map_path)
+        log.error("product_map_negative.json not found at %s", map_path)
         return 1
     product_map = json.loads(map_path.read_text())
-    log.info("loaded product_map.json with %d entries", len(product_map))
+    log.info("loaded product_map_negative.json with %d entries", len(product_map))
 
     # --- scan files ---
     log.info("[1/3] scanning %s for payload files", args.input)
