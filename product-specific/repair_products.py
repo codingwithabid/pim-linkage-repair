@@ -1374,7 +1374,7 @@ def main() -> int:
                     help="Output dir for product_map.json, duplicates, payloads")
     ap.add_argument(
         "--api-host",
-        default="http://localhost:8080",
+        default="https://management-api.upstartcommerce.com",
     )
     ap.add_argument("--site-id", default=PRIMARY_SITE_ID)
     ap.add_argument(
@@ -1384,10 +1384,10 @@ def main() -> int:
     )
     ap.add_argument(
         "--session-id",
-        default=os.environ.get("API_SESSION_ID", "example"),
+        default=os.environ.get("API_SESSION_ID", "4tF1vStHuC5xmdSGISdXcQ.dadyBSBocF0s-tVRA86FhsAbEV8RiH_uzov8Ma2vzO4qWtH76OqcMkcFQNA9ZzhLNMUANBG441YFrCfCpqAzkhXNNg16JY8bshW3GYp1BMQzy4Ms_mEBfmi7QOMUGUsv"),
     )
     ap.add_argument("--cookie", default=os.environ.get("API_COOKIE", ""))
-    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--limit", type=int, default=0,
                     help="Process first N clean products (0=all). For testing.")
     ap.add_argument("--dry-run", action="store_true",
