@@ -374,6 +374,7 @@ def load_file(path: str, source_label: str):
                 "source": source_label,
                 "scope": scope,
                 "state": row.get("state", ""),
+                "status": row.get("status", ""),
                 "site_ids": row.get("site_ids", ""),
                 "sku": row.get("sku", ""),
                 "date_modified": row.get("date_modified", ""),
@@ -406,14 +407,25 @@ def merge_version_dicts(*dicts):
 
 
 def build_variant_meta(variant_versions):
-    """Return dict[variant_id] -> {"name": str, "template_id": str}."""
+    """Return dict[variant_id] -> {"name": str, "template_id": str, "state": str, "status": str}."""
     meta = {}
     for vid, versions in variant_versions.items():
         if not versions:
             continue
         name = pick_live_first(versions, "product_name")
         tid = pick_live_first(versions, "template_id")
-        meta[vid] = {"name": name, "template_id": tid}
+        # State + status reflect the variant's CURRENT condition (live > draft).
+        # These power the missing_variant_states column on the product-side
+        # summary, so the reviewer can see at a glance which "missing"
+        # variants are archived vs. normal, draft vs. published.
+        state = pick_live_first(versions, "state")
+        status = pick_live_first(versions, "status")
+        meta[vid] = {
+            "name": name,
+            "template_id": tid,
+            "state": state,
+            "status": status,
+        }
     return meta
 
 
@@ -711,15 +723,47 @@ def aggregate_into_products(variant_findings, variant_versions, product_latest,
             elif in_latest_list:
                 by_product[pid]["attached_variants"].append(vid)
             else:
-                variant_ever_claimed_p = any(
-                    pid in v["parent_ids"]
-                    for v in variant_versions.get(vid, [])
-                )
-                code = "PARENT_DOES_NOT_LINK_BACK" if variant_ever_claimed_p \
-                       else "PRODUCT_DROPPED_VARIANT"
-                by_product[pid]["missing_variants"].append(vid)
-                by_product[pid]["issue_summary"][code] += 1
-                by_product[pid]["variants_by_issue"][code].add(vid)
+                # The variant was historically associated with this product
+                # (either via parent_ids on some variant version, or via
+                # variant_ids on some product version), but:
+                #   - the variant has no live issues (in_finding == False), AND
+                #   - the product's latest variant_ids does NOT include vid.
+                #
+                # Decide between three outcomes by asking what BOTH sides
+                # currently say:
+                #
+                #   1. Variant's LATEST parent_ids includes pid → variant
+                #      currently claims pid as its parent but pid doesn't
+                #      list it back. This is the genuine one-sided
+                #      PARENT_DOES_NOT_LINK_BACK case.
+                #
+                #   2. Variant's latest parent_ids does NOT include pid
+                #      AND pid's latest variant_ids does NOT include vid
+                #      → both sides agree the link is gone. This is a
+                #      fully-resolved historical association — NOT a real
+                #      problem. Skip it entirely.
+                #
+                #      Before the fix, this branch was incorrectly using
+                #      "did the variant EVER claim pid in any historical
+                #      version" — which fires PARENT_DOES_NOT_LINK_BACK
+                #      for clean reparents like BO-MPSTWC moving from
+                #      prod3070149 to prod3070151. The variant CURRENTLY
+                #      points at prod3070151 and prod3070149 has correctly
+                #      dropped it from variant_ids — nothing to flag.
+                #
+                #   3. The product's latest variant_ids includes vid is
+                #      already handled by the `in_latest_list` branch
+                #      above, so this code path can only reach (1) or (2).
+                latest_parents = variant_latest_parent.get(vid, {}).get("latest_parents", set())
+                if pid in latest_parents:
+                    # (1) — variant currently claims pid as a parent but
+                    #       pid doesn't list it back.
+                    by_product[pid]["missing_variants"].append(vid)
+                    by_product[pid]["issue_summary"]["PARENT_DOES_NOT_LINK_BACK"] += 1
+                    by_product[pid]["variants_by_issue"]["PARENT_DOES_NOT_LINK_BACK"].add(vid)
+                else:
+                    # (2) — both sides agree the link is gone. Don't flag.
+                    pass
 
     out = {}
     for pid, data in by_product.items():
@@ -757,6 +801,28 @@ def aggregate_into_products(variant_findings, variant_versions, product_latest,
 
 # ---------------- writer ----------------
 
+def _format_variant_state(meta_entry: dict) -> str:
+    """
+    Render a variant's current state+status into a compact tag like
+    "ARCHIVED/PUBLISHED" for the missing_variant_states column.
+
+    Falls back gracefully when one or both fields are missing:
+      - both present  → "STATE/STATUS"
+      - only state    → "STATE/—"
+      - only status   → "—/STATUS"
+      - neither       → "—/—"
+
+    The slash-separated shape makes it easy to sort/filter in Excel
+    (state-first, since that's the most common triage axis: "show me
+    the archived ones first").
+    """
+    if not meta_entry:
+        return "—/—"
+    state = (meta_entry.get("state") or "").strip() or "—"
+    status = (meta_entry.get("status") or "").strip() or "—"
+    return f"{state}/{status}"
+
+
 def write_excel(product_view, variant_findings, product_latest, variant_versions,
                 variant_meta,
                 live_counts, draft_counts, output_path):
@@ -773,9 +839,15 @@ def write_excel(product_view, variant_findings, product_latest, variant_versions
 
     ws1 = wb.active
     ws1.title = "Product-side summary"
+    # NEW COLUMN: missing_variant_states — one entry per missing variant,
+    # comma-separated, in the SAME ORDER as `missing_variants`. Each entry
+    # is "STATE/STATUS" (see _format_variant_state). Lets the reviewer see
+    # at a glance which missing variants are archived vs. normal without
+    # cross-referencing the Variant details sheet.
     headers = ["product_id", "product_name", "product_template_id",
                "live_state", "draft_state", "issue_label",
-               "missing_variants", "attached_variants",
+               "missing_variants", "missing_variant_states",
+               "attached_variants",
                "attached_count", "should_be_attached",
                "should_be_attached_variant_names",
                "should_be_attached_variant_template_ids",
@@ -854,6 +926,17 @@ def write_excel(product_view, variant_findings, product_latest, variant_versions
             breakdown_lines.append(f"{code}: {', '.join(vids)}")
         breakdown = "\n".join(breakdown_lines) if breakdown_lines else "—"
 
+        # Build the parallel state/status list. ORDER MATCHES `missing`
+        # exactly so the reviewer can scan row-by-row across the two
+        # columns. If a variant has no meta entry (shouldn't happen for
+        # variants that appeared in our scan), fall back to "—/—" rather
+        # than skipping — keeping list lengths aligned matters more than
+        # being terse.
+        missing_states_list = [
+            _format_variant_state(variant_meta.get(vid, {})) for vid in missing
+        ]
+        missing_states_str = ", ".join(missing_states_list) if missing_states_list else "—"
+
         ws1.append([
             pid,
             product_name,
@@ -862,6 +945,7 @@ def write_excel(product_view, variant_findings, product_latest, variant_versions
             draft_state,
             issue_label,
             ", ".join(missing) if missing else "—",
+            missing_states_str,
             ", ".join(attached) if attached else "—",
             attached_count,
             ", ".join(should) if should else "—",
@@ -883,10 +967,15 @@ def write_excel(product_view, variant_findings, product_latest, variant_versions
                 cell.fill = complete_fill
             elif missing:
                 cell.fill = issue_fill
+        # stale_leftover_variants is now column 16 (was 15) because of
+        # the new missing_variant_states column inserted before
+        # attached_variants. Update the highlight target accordingly.
         if stale and not is_complete:
-            ws1.cell(row=row_idx, column=15).fill = stale_fill
+            ws1.cell(row=row_idx, column=16).fill = stale_fill
 
-    widths = [42, 50, 42, 14, 14, 40, 60, 60, 16, 60, 60, 42, 60, 22, 60, 14, 40, 80]
+    # Column widths — one entry per header. missing_variant_states (col 8)
+    # gets 35 since it carries one tag per missing variant.
+    widths = [42, 50, 42, 14, 14, 40, 60, 35, 60, 16, 60, 60, 42, 60, 22, 60, 14, 40, 80]
     for i, w in enumerate(widths, start=1):
         ws1.column_dimensions[get_column_letter(i)].width = w
     ws1.freeze_panes = "A2"
@@ -963,6 +1052,11 @@ def write_excel(product_view, variant_findings, product_latest, variant_versions
          "version no longer does — and the variant itself never claimed this product as a parent "
          "in any version. The link existed historically only from the product's side, then was "
          "removed. Indicates a one-sided historical association that's now fully severed."),
+        ("missing_variant_states column",
+         "Per-variant state/status for the variants listed in missing_variants, in the same order. "
+         "Each entry is 'STATE/STATUS' (e.g. 'ARCHIVED/PUBLISHED', 'NORMAL/DRAFT'). A dash '—' means "
+         "the field wasn't present on the variant. Use this to triage: archived variants typically "
+         "need the archived-variant repair flow, while NORMAL ones can go through the standard push."),
     ]
     for code, meaning in defs:
         ws3.append([code, meaning])
@@ -1035,6 +1129,27 @@ def main():
 
     product_versions = merge_version_dicts(live_products_v, draft_products_v)
     variant_versions = merge_version_dicts(live_variants_v, draft_variants_v)
+
+    # Unique-variant counts before any issue analysis runs. These tell you
+    # "what's in the system" — useful as a sanity check that the inputs
+    # loaded the way you expected and as the denominator for later ratios.
+    #
+    #   live          — distinct variant_ids found in the LIVE csv
+    #   draft         — distinct variant_ids found in the DRAFT csv
+    #                   (may overlap with live: a variant with a pending
+    #                    edit shows up in both)
+    #   draft_only    — in draft but NOT in live (truly new variants the
+    #                   draft introduces, no live counterpart yet)
+    #   total_union   — distinct variants across both sources combined
+    live_variant_ids  = set(live_variants_v.keys())
+    draft_variant_ids = set(draft_variants_v.keys())
+    draft_only_ids    = draft_variant_ids - live_variant_ids
+    union_ids         = live_variant_ids | draft_variant_ids
+    print("Unique variant counts (before issue analysis):")
+    print(f"  live:        {len(live_variant_ids)}")
+    print(f"  draft:       {len(draft_variant_ids)}")
+    print(f"  draft-only:  {len(draft_only_ids)}   (in draft, NOT in live)")
+    print(f"  total union: {len(union_ids)}   (live + draft)")
 
     product_latest = latest_product_state(product_versions)
     variant_latest_parent = pick_latest_parent_per_variant(
